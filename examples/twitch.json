@@ -1,0 +1,52 @@
+{
+  "host": "127.0.0.1",
+  "port": 1080,
+  "dc_ip": [
+    "2:149.154.167.220",
+    "4:149.154.167.220"
+  ],
+  "verbose": false,
+  "upstream_socks5": {
+    "host": "proxy.example.com",
+    "port": 1080,
+    "username": "alice",
+    "password": "secret"
+  },
+  "default_route": "direct",
+  "routing_rules": [
+    {
+      "name": "twitch-upstream",
+      "domains": [
+        "twitch.tv",
+        "*.twitch.tv",
+        "twitchcdn.net",
+        "*.twitchcdn.net",
+        "ttvnw.net",
+        "*.ttvnw.net",
+        "jtvnw.net",
+        "*.jtvnw.net"
+      ],
+      "cidrs": [],
+      "protocols": [
+        "tcp",
+        "udp"
+      ],
+      "action": "upstream"
+    },
+    {
+      "name": "local-network-direct",
+      "domains": [],
+      "cidrs": [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8"
+      ],
+      "protocols": [
+        "tcp",
+        "udp"
+      ],
+      "action": "direct"
+    }
+  ]
+}

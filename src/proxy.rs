@@ -2,14 +2,19 @@ use crate::mtproto::{
     dc_from_init, is_http_transport, is_telegram_ip, known_dc_for_ip, patch_init_dc, DcRoute,
     MsgSplitter,
 };
+use crate::{
+    config::{RouteAction, RouteProtocol, UpstreamSocks5Config},
+    routing::{RoutingPolicy, RoutingTarget},
+};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use native_tls::TlsConnector as NativeTlsConnector;
 use rand::RngCore;
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::{pending, Future},
     fmt, io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -18,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{lookup_host, TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
     time::timeout,
 };
@@ -31,23 +36,50 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 const DC_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 const READ_CHUNK_SIZE: usize = 65_536;
+const UDP_BUFFER_SIZE: usize = 65_536;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub struct ProxyOptions {
     pub host: String,
     pub port: u16,
     pub dc_map: BTreeMap<u8, Ipv4Addr>,
+    pub upstream_socks5: Option<UpstreamSocks5Config>,
+    pub routing_policy: RoutingPolicy,
 }
 
 pub async fn run(options: ProxyOptions) -> io::Result<()> {
+    run_until(options, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+pub async fn run_until<F>(options: ProxyOptions, shutdown: F) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind((options.host.as_str(), options.port)).await?;
+    run_on_listener(listener, options, shutdown).await
+}
+
+pub async fn run_on_listener<F>(
+    listener: TcpListener,
+    options: ProxyOptions,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
     let tls_connector = NativeTlsConnector::builder()
         .build()
         .map(TlsConnector::from)
         .map_err(other_io_error)?;
 
-    let listener = TcpListener::bind((options.host.as_str(), options.port)).await?;
+    let listen_addr = listener.local_addr()?;
     let state = Arc::new(AppState {
         dc_map: options.dc_map,
+        upstream_socks5: options.upstream_socks5,
+        routing_policy: options.routing_policy,
         ws_blacklist: Mutex::new(HashSet::new()),
         dc_fail_until: Mutex::new(HashMap::new()),
         tls_connector,
@@ -56,16 +88,20 @@ pub async fn run(options: ProxyOptions) -> io::Result<()> {
 
     info!("============================================================");
     info!("  tg2l");
-    info!("  Listening on   {}:{}", options.host, options.port);
+    info!("  Listening on   {}", listen_addr);
     info!("  Target DC IPs:");
     for (dc, ip) in &state.dc_map {
         info!("    DC{}: {}", dc, ip);
     }
+    if let Some(upstream) = &state.upstream_socks5 {
+        info!("  Non-Telegram TCP: upstream SOCKS5 {}", upstream.endpoint());
+        info!("  Generic UDP: upstream SOCKS5 {}", upstream.endpoint());
+    } else {
+        info!("  Non-Telegram TCP: direct passthrough");
+        info!("  Generic UDP: direct relay");
+    }
     info!("============================================================");
-    info!(
-        "  Configure Telegram Desktop: SOCKS5 {}:{} (no user/pass)",
-        options.host, options.port
-    );
+    info!("  Local SOCKS5 endpoint: {} (no user/pass)", listen_addr);
     info!("============================================================");
 
     let stats_state = Arc::clone(&state);
@@ -73,10 +109,12 @@ pub async fn run(options: ProxyOptions) -> io::Result<()> {
         stats_logger(stats_state).await;
     });
 
+    tokio::pin!(shutdown);
+
     loop {
         let shutdown_state = Arc::clone(&state);
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 info!("Shutting down. Final stats: {}", shutdown_state.stats.summary());
                 break;
             }
@@ -166,10 +204,6 @@ async fn handle_client_inner(
     read_exact_timeout(&mut client, &mut req, SOCKS_TIMEOUT).await?;
     let cmd = req[1];
     let atyp = req[3];
-    if cmd != 1 {
-        client.write_all(&socks5_reply(0x07)).await?;
-        return Ok(());
-    }
 
     let destination = match atyp {
         1 => {
@@ -199,6 +233,15 @@ async fn handle_client_inner(
     read_exact_timeout(&mut client, &mut port_raw, SOCKS_TIMEOUT).await?;
     let port = u16::from_be_bytes(port_raw);
 
+    if cmd == 3 {
+        return handle_udp_associate(client, destination, port, label, state).await;
+    }
+
+    if cmd != 1 {
+        client.write_all(&socks5_reply(0x07)).await?;
+        return Ok(());
+    }
+
     if let Destination::Ipv6(ipv6) = &destination {
         error!(
             "[{}] IPv6 address detected: {}:{} — IPv6 is not supported",
@@ -214,12 +257,19 @@ async fn handle_client_inner(
     };
 
     if telegram_ip.is_none() {
+        let route_action = state.route_for_destination(&destination, RouteProtocol::Tcp);
         state
             .stats
             .connections_passthrough
             .fetch_add(1, Ordering::Relaxed);
-        debug!("[{}] passthrough -> {}:{}", label, destination, port);
-        return passthrough(client, &destination, port, label).await;
+        debug!(
+            "[{}] passthrough -> {}:{} via {:?}",
+            label,
+            destination,
+            port,
+            route_action,
+        );
+        return passthrough(client, &destination, port, label, &state, route_action).await;
     }
 
     let dst_ip = telegram_ip.expect("telegram_ip checked above");
@@ -377,8 +427,15 @@ async fn passthrough(
     destination: &Destination,
     port: u16,
     label: &str,
+    state: &AppState,
+    route_action: RouteAction,
 ) -> io::Result<()> {
-    let mut remote = match timeout(CONNECT_TIMEOUT, connect_destination(destination, port)).await {
+    let mut remote = match timeout(
+        CONNECT_TIMEOUT,
+        connect_destination(destination, port, state.upstream_for_route(route_action)),
+    )
+    .await
+    {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             warn!(
@@ -398,8 +455,183 @@ async fn passthrough(
         }
     };
 
+    if matches!(route_action, RouteAction::Upstream) {
+        state
+            .stats
+            .connections_upstream
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     client.write_all(&socks5_reply(0x00)).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    Ok(())
+}
+
+async fn handle_udp_associate(
+    mut client: TcpStream,
+    requested_client: Destination,
+    requested_port: u16,
+    label: &str,
+    state: Arc<AppState>,
+) -> io::Result<()> {
+    let tcp_peer = client.peer_addr()?;
+    let udp_bind_addr = SocketAddr::new(client.local_addr()?.ip(), 0);
+    let udp_socket = UdpSocket::bind(udp_bind_addr).await?;
+    let udp_listen_addr = udp_socket.local_addr()?;
+
+    client
+        .write_all(&socks5_reply_addr(0x00, udp_listen_addr))
+        .await?;
+
+    state
+        .stats
+        .udp_associations
+        .fetch_add(1, Ordering::Relaxed);
+
+    info!(
+        "[{}] UDP associate ready on {}",
+        label,
+        udp_listen_addr,
+    );
+
+    let mut client_guard = tokio::spawn(async move {
+        let mut probe = [0_u8; 1];
+        let _ = client.read(&mut probe).await;
+    });
+    let mut upstream_guard = None;
+    let mut upstream_relay_addr = None;
+
+    let expected_client_ip = client_udp_ip_hint(tcp_peer, &requested_client);
+    let mut client_udp_addr = requested_client_udp_addr(&requested_client, requested_port);
+    let mut buffer = vec![0_u8; UDP_BUFFER_SIZE];
+    let started_at = Instant::now();
+    let mut up_packets = 0_u64;
+    let mut down_packets = 0_u64;
+    let mut up_bytes = 0_u64;
+    let mut down_bytes = 0_u64;
+
+    loop {
+        tokio::select! {
+            _ = &mut client_guard => {
+                debug!("[{}] UDP associate control connection closed", label);
+                break;
+            }
+            _ = async {
+                if let Some(handle) = upstream_guard.as_mut() {
+                    let _ = handle.await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => {
+                warn!("[{}] upstream UDP control connection closed", label);
+                break;
+            }
+            received = udp_socket.recv_from(&mut buffer) => {
+                let (bytes_read, source_addr) = received?;
+                let packet = &buffer[..bytes_read];
+
+                if is_udp_client_source(source_addr, client_udp_addr, expected_client_ip) {
+                    if client_udp_addr.is_none() {
+                        client_udp_addr = Some(source_addr);
+                    }
+
+                    let (destination, port, payload) = match parse_socks5_udp_packet(packet) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            debug!("[{}] invalid UDP packet from client {}: {}", label, source_addr, error);
+                            continue;
+                        }
+                    };
+
+                    let route_action = state.route_for_destination(&destination, RouteProtocol::Udp);
+
+                    if matches!(route_action, RouteAction::Upstream) {
+                        ensure_upstream_udp_association(
+                            label,
+                            &state,
+                            &mut upstream_relay_addr,
+                            &mut upstream_guard,
+                        )
+                        .await?;
+
+                        let relay_addr = upstream_relay_addr.expect("upstream relay must be initialized");
+                        let request = build_socks5_udp_packet(&destination, port, payload)?;
+                        udp_socket.send_to(&request, relay_addr).await?;
+                    } else {
+                        send_udp_payload(&udp_socket, &destination, port, payload).await?;
+                    }
+
+                    up_packets += 1;
+                    up_bytes += payload.len() as u64;
+                    state
+                        .stats
+                        .bytes_up
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    continue;
+                }
+
+                let Some(client_addr) = client_udp_addr else {
+                    debug!("[{}] dropping UDP packet before client source is known", label);
+                    continue;
+                };
+
+                let response = if upstream_relay_addr.is_some_and(|relay_addr| source_addr == relay_addr) {
+                    let (destination, port, payload) = match parse_socks5_udp_packet(packet) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            debug!("[{}] invalid UDP packet from upstream {}: {}", label, source_addr, error);
+                            continue;
+                        }
+                    };
+
+                    down_packets += 1;
+                    down_bytes += payload.len() as u64;
+                    state
+                        .stats
+                        .bytes_down
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+                    build_socks5_udp_packet(&destination, port, payload)?
+                } else {
+                    let payload = packet;
+                    down_packets += 1;
+                    down_bytes += payload.len() as u64;
+                    state
+                        .stats
+                        .bytes_down
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+                    build_socks5_udp_packet(
+                        &destination_from_socket_addr(source_addr),
+                        source_addr.port(),
+                        payload,
+                    )?
+                };
+
+                udp_socket.send_to(&response, client_addr).await?;
+            }
+        }
+    }
+
+    if !client_guard.is_finished() {
+        client_guard.abort();
+    }
+    if let Some(handle) = upstream_guard.as_mut() {
+        if !handle.is_finished() {
+            handle.abort();
+        }
+    }
+
+    info!(
+        "[{}] UDP associate closed: ^{} ({} pkts) v{} ({} pkts) in {:.1}s",
+        label,
+        human_bytes(up_bytes),
+        up_packets,
+        human_bytes(down_bytes),
+        down_packets,
+        started_at.elapsed().as_secs_f32()
+    );
+
     Ok(())
 }
 
@@ -412,7 +644,14 @@ async fn tcp_fallback(
     state: &AppState,
     route: Option<DcRoute>,
 ) -> io::Result<()> {
-    let mut remote = match timeout(CONNECT_TIMEOUT, TcpStream::connect((dst, port))).await {
+    let destination = Destination::Ipv4(dst);
+    let route_action = state.route_for_destination(&destination, RouteProtocol::Tcp);
+    let mut remote = match timeout(
+        CONNECT_TIMEOUT,
+        connect_destination(&destination, port, state.upstream_for_route(route_action)),
+    )
+    .await
+    {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             warn!(
@@ -434,6 +673,12 @@ async fn tcp_fallback(
         .stats
         .connections_tcp_fallback
         .fetch_add(1, Ordering::Relaxed);
+    if matches!(route_action, RouteAction::Upstream) {
+        state
+            .stats
+            .connections_upstream
+            .fetch_add(1, Ordering::Relaxed);
+    }
     remote.write_all(init).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
 
@@ -558,12 +803,355 @@ async fn read_client_to_channel(
     }
 }
 
-async fn connect_destination(destination: &Destination, port: u16) -> io::Result<TcpStream> {
+async fn connect_destination(
+    destination: &Destination,
+    port: u16,
+    upstream: Option<&UpstreamSocks5Config>,
+) -> io::Result<TcpStream> {
+    if let Some(upstream) = upstream {
+        return connect_via_upstream_socks5(destination, port, upstream).await;
+    }
+
     match destination {
         Destination::Ipv4(ip) => TcpStream::connect((*ip, port)).await,
         Destination::Domain(host) => TcpStream::connect((host.as_str(), port)).await,
         Destination::Ipv6(ip) => TcpStream::connect((*ip, port)).await,
     }
+}
+
+async fn connect_via_upstream_socks5(
+    destination: &Destination,
+    port: u16,
+    upstream: &UpstreamSocks5Config,
+) -> io::Result<TcpStream> {
+    let mut stream = connect_to_upstream_socks5(upstream).await?;
+    let request = upstream_socks5_request(0x01, destination, port)?;
+    stream.write_all(&request).await?;
+
+    let mut header = [0_u8; 4];
+    read_exact_timeout(&mut stream, &mut header, SOCKS_TIMEOUT).await?;
+    if header[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "upstream SOCKS5 connect reply returned invalid version",
+        ));
+    }
+    if header[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "upstream SOCKS5 connect to {}:{} failed with status 0x{:02x}",
+                destination, port, header[1]
+            ),
+        ));
+    }
+
+    consume_upstream_socks5_bound_address(&mut stream, header[3]).await?;
+    Ok(stream)
+}
+
+async fn connect_to_upstream_socks5(upstream: &UpstreamSocks5Config) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect((upstream.host.as_str(), upstream.port)).await?;
+    if let Err(error) = stream.set_nodelay(true) {
+        debug!(
+            "failed to enable TCP_NODELAY for upstream {}: {}",
+            upstream.endpoint(),
+            error
+        );
+    }
+
+    let use_password_auth = upstream.username.is_some() || upstream.password.is_some();
+    let mut greeting = Vec::with_capacity(4);
+    greeting.push(0x05);
+    if use_password_auth {
+        greeting.push(2);
+        greeting.extend_from_slice(&[0x00, 0x02]);
+    } else {
+        greeting.push(1);
+        greeting.push(0x00);
+    }
+    stream.write_all(&greeting).await?;
+
+    let mut method_reply = [0_u8; 2];
+    read_exact_timeout(&mut stream, &mut method_reply, SOCKS_TIMEOUT).await?;
+    if method_reply[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "upstream SOCKS5 server returned invalid version",
+        ));
+    }
+
+    match method_reply[1] {
+        0x00 => {}
+        0x02 => upstream_socks5_auth(&mut stream, upstream).await?,
+        0xFF => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "upstream SOCKS5 server rejected all auth methods",
+            ));
+        }
+        method => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("upstream SOCKS5 server selected unsupported auth method 0x{method:02x}"),
+            ));
+        }
+    }
+
+    Ok(stream)
+}
+
+async fn establish_upstream_udp_association(
+    upstream: &UpstreamSocks5Config,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let mut stream = connect_to_upstream_socks5(upstream).await?;
+    let peer_addr = stream.peer_addr()?;
+    let request = upstream_socks5_request(0x03, &Destination::Ipv4(Ipv4Addr::UNSPECIFIED), 0)?;
+    stream.write_all(&request).await?;
+
+    let mut header = [0_u8; 4];
+    read_exact_timeout(&mut stream, &mut header, SOCKS_TIMEOUT).await?;
+    if header[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "upstream SOCKS5 UDP reply returned invalid version",
+        ));
+    }
+    if header[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "upstream SOCKS5 UDP associate failed with status 0x{:02x}",
+                header[1]
+            ),
+        ));
+    }
+
+    let (relay_destination, relay_port) = read_socks5_destination(&mut stream, header[3]).await?;
+    let relay_addr = resolve_udp_relay_addr(peer_addr, &relay_destination, relay_port).await?;
+    Ok((stream, relay_addr))
+}
+
+async fn upstream_socks5_auth(
+    stream: &mut TcpStream,
+    upstream: &UpstreamSocks5Config,
+) -> io::Result<()> {
+    let username = upstream.username.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "upstream SOCKS5 password auth requires username",
+        )
+    })?;
+    let password = upstream.password.as_deref().unwrap_or("");
+
+    let username_len = u8::try_from(username.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "upstream SOCKS5 username must be at most 255 bytes",
+        )
+    })?;
+    let password_len = u8::try_from(password.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "upstream SOCKS5 password must be at most 255 bytes",
+        )
+    })?;
+
+    let mut request = Vec::with_capacity(3 + username.len() + password.len());
+    request.push(0x01);
+    request.push(username_len);
+    request.extend_from_slice(username.as_bytes());
+    request.push(password_len);
+    request.extend_from_slice(password.as_bytes());
+    stream.write_all(&request).await?;
+
+    let mut reply = [0_u8; 2];
+    read_exact_timeout(stream, &mut reply, SOCKS_TIMEOUT).await?;
+    if reply[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "upstream SOCKS5 username/password auth failed",
+        ));
+    }
+
+    Ok(())
+}
+
+fn upstream_socks5_request(cmd: u8, destination: &Destination, port: u16) -> io::Result<Vec<u8>> {
+    let mut request = Vec::with_capacity(22);
+    request.extend_from_slice(&[0x05, cmd, 0x00]);
+
+    match destination {
+        Destination::Ipv4(ip) => {
+            request.push(0x01);
+            request.extend_from_slice(&ip.octets());
+        }
+        Destination::Domain(host) => {
+            let host_len = u8::try_from(host.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination domain must be at most 255 bytes for SOCKS5",
+                )
+            })?;
+            request.push(0x03);
+            request.push(host_len);
+            request.extend_from_slice(host.as_bytes());
+        }
+        Destination::Ipv6(ip) => {
+            request.push(0x04);
+            request.extend_from_slice(&ip.octets());
+        }
+    }
+
+    request.extend_from_slice(&port.to_be_bytes());
+    Ok(request)
+}
+
+async fn consume_upstream_socks5_bound_address(
+    stream: &mut TcpStream,
+    atyp: u8,
+) -> io::Result<()> {
+    let _ = read_socks5_destination(stream, atyp).await?;
+
+    Ok(())
+}
+
+async fn read_socks5_destination(
+    stream: &mut TcpStream,
+    atyp: u8,
+) -> io::Result<(Destination, u16)> {
+    let destination = match atyp {
+        0x01 => {
+            let mut raw = [0_u8; 4];
+            read_exact_timeout(stream, &mut raw, SOCKS_TIMEOUT).await?;
+            Destination::Ipv4(Ipv4Addr::from(raw))
+        }
+        0x03 => {
+            let mut len = [0_u8; 1];
+            read_exact_timeout(stream, &mut len, SOCKS_TIMEOUT).await?;
+            let mut raw = vec![0_u8; len[0] as usize];
+            read_exact_timeout(stream, &mut raw, SOCKS_TIMEOUT).await?;
+            Destination::Domain(String::from_utf8_lossy(&raw).into_owned())
+        }
+        0x04 => {
+            let mut raw = [0_u8; 16];
+            read_exact_timeout(stream, &mut raw, SOCKS_TIMEOUT).await?;
+            Destination::Ipv6(Ipv6Addr::from(raw))
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("upstream SOCKS5 returned unsupported address type 0x{atyp:02x}"),
+            ));
+        }
+    };
+
+    let mut port_raw = [0_u8; 2];
+    read_exact_timeout(stream, &mut port_raw, SOCKS_TIMEOUT).await?;
+    Ok((destination, u16::from_be_bytes(port_raw)))
+}
+
+async fn resolve_udp_relay_addr(
+    peer_addr: SocketAddr,
+    destination: &Destination,
+    port: u16,
+) -> io::Result<SocketAddr> {
+    match destination {
+        Destination::Ipv4(ip) if ip.is_unspecified() => Ok(SocketAddr::new(peer_addr.ip(), port)),
+        Destination::Ipv6(ip) if ip.is_unspecified() => Ok(SocketAddr::new(peer_addr.ip(), port)),
+        _ => resolve_destination(destination, port).await,
+    }
+}
+
+async fn resolve_destination(destination: &Destination, port: u16) -> io::Result<SocketAddr> {
+    match destination {
+        Destination::Ipv4(ip) => Ok(SocketAddr::new(IpAddr::V4(*ip), port)),
+        Destination::Ipv6(ip) => Ok(SocketAddr::new(IpAddr::V6(*ip), port)),
+        Destination::Domain(host) => {
+            let mut addresses = lookup_host((host.as_str(), port)).await?;
+            addresses.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("failed to resolve destination {host}:{port}"),
+                )
+            })
+        }
+    }
+}
+
+async fn send_udp_payload(
+    socket: &UdpSocket,
+    destination: &Destination,
+    port: u16,
+    payload: &[u8],
+) -> io::Result<()> {
+    match destination {
+        Destination::Ipv4(ip) => {
+            socket.send_to(payload, (*ip, port)).await?;
+        }
+        Destination::Domain(host) => {
+            socket.send_to(payload, (host.as_str(), port)).await?;
+        }
+        Destination::Ipv6(ip) => {
+            socket.send_to(payload, (*ip, port)).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn ensure_upstream_udp_association(
+    label: &str,
+    state: &AppState,
+    upstream_relay_addr: &mut Option<SocketAddr>,
+    upstream_guard: &mut Option<tokio::task::JoinHandle<()>>,
+) -> io::Result<()> {
+    if upstream_relay_addr.is_some() {
+        return Ok(());
+    }
+
+    let upstream = state.upstream_socks5.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "routing requested upstream UDP but upstream_socks5 is not configured",
+        )
+    })?;
+
+    let (mut control, relay_addr) = match timeout(CONNECT_TIMEOUT, establish_upstream_udp_association(upstream)).await {
+        Ok(Ok(values)) => values,
+        Ok(Err(error)) => {
+            warn!(
+                "[{}] UDP associate upstream setup failed via {}: {}",
+                label,
+                upstream.endpoint(),
+                error
+            );
+            return Err(error);
+        }
+        Err(_) => {
+            let error = io::Error::new(io::ErrorKind::TimedOut, "upstream UDP associate timed out");
+            warn!(
+                "[{}] UDP associate upstream setup timed out via {}",
+                label,
+                upstream.endpoint()
+            );
+            return Err(error);
+        }
+    };
+
+    state
+        .stats
+        .connections_upstream
+        .fetch_add(1, Ordering::Relaxed);
+
+    *upstream_relay_addr = Some(relay_addr);
+    *upstream_guard = Some(tokio::spawn(async move {
+        let mut probe = [0_u8; 1];
+        let _ = control.read(&mut probe).await;
+    }));
+
+    info!("[{}] UDP upstream relay active on {}", label, relay_addr);
+    Ok(())
 }
 
 async fn read_exact_timeout(
@@ -579,6 +1167,174 @@ async fn read_exact_timeout(
 
 fn socks5_reply(status: u8) -> [u8; 10] {
     [0x05, status, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+}
+
+fn socks5_reply_addr(status: u8, address: SocketAddr) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[0x05, status, 0x00]);
+
+    match address {
+        SocketAddr::V4(address) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&address.ip().octets());
+            reply.extend_from_slice(&address.port().to_be_bytes());
+        }
+        SocketAddr::V6(address) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&address.ip().octets());
+            reply.extend_from_slice(&address.port().to_be_bytes());
+        }
+    }
+
+    reply
+}
+
+fn parse_socks5_udp_packet(packet: &[u8]) -> io::Result<(Destination, u16, &[u8])> {
+    if packet.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UDP packet too short for SOCKS5 header",
+        ));
+    }
+    if packet[0] != 0 || packet[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SOCKS5 UDP reserved bytes",
+        ));
+    }
+    if packet[2] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOCKS5 UDP fragmentation is not supported",
+        ));
+    }
+
+    let mut offset = 4_usize;
+    let destination = match packet[3] {
+        0x01 => {
+            if packet.len() < offset + 4 + 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS5 UDP packet truncated for IPv4 address",
+                ));
+            }
+            let ip = Ipv4Addr::from([packet[offset], packet[offset + 1], packet[offset + 2], packet[offset + 3]]);
+            offset += 4;
+            Destination::Ipv4(ip)
+        }
+        0x03 => {
+            if packet.len() < offset + 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS5 UDP packet truncated for domain length",
+                ));
+            }
+            let len = packet[offset] as usize;
+            offset += 1;
+            if packet.len() < offset + len + 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS5 UDP packet truncated for domain name",
+                ));
+            }
+            let host = String::from_utf8_lossy(&packet[offset..offset + len]).into_owned();
+            offset += len;
+            Destination::Domain(host)
+        }
+        0x04 => {
+            if packet.len() < offset + 16 + 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS5 UDP packet truncated for IPv6 address",
+                ));
+            }
+            let mut raw = [0_u8; 16];
+            raw.copy_from_slice(&packet[offset..offset + 16]);
+            offset += 16;
+            Destination::Ipv6(Ipv6Addr::from(raw))
+        }
+        atyp => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported SOCKS5 UDP address type 0x{atyp:02x}"),
+            ));
+        }
+    };
+
+    let port = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+    offset += 2;
+
+    Ok((destination, port, &packet[offset..]))
+}
+
+fn build_socks5_udp_packet(destination: &Destination, port: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let mut packet = Vec::with_capacity(payload.len() + 22);
+    packet.extend_from_slice(&[0x00, 0x00, 0x00]);
+
+    match destination {
+        Destination::Ipv4(ip) => {
+            packet.push(0x01);
+            packet.extend_from_slice(&ip.octets());
+        }
+        Destination::Domain(host) => {
+            let host_len = u8::try_from(host.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP destination domain must be at most 255 bytes",
+                )
+            })?;
+            packet.push(0x03);
+            packet.push(host_len);
+            packet.extend_from_slice(host.as_bytes());
+        }
+        Destination::Ipv6(ip) => {
+            packet.push(0x04);
+            packet.extend_from_slice(&ip.octets());
+        }
+    }
+
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(payload);
+    Ok(packet)
+}
+
+fn destination_from_socket_addr(address: SocketAddr) -> Destination {
+    match address {
+        SocketAddr::V4(address) => Destination::Ipv4(*address.ip()),
+        SocketAddr::V6(address) => Destination::Ipv6(*address.ip()),
+    }
+}
+
+fn requested_client_udp_addr(destination: &Destination, port: u16) -> Option<SocketAddr> {
+    if port == 0 {
+        return None;
+    }
+
+    match destination {
+        Destination::Ipv4(ip) if !ip.is_unspecified() => Some(SocketAddr::new(IpAddr::V4(*ip), port)),
+        Destination::Ipv6(ip) if !ip.is_unspecified() => Some(SocketAddr::new(IpAddr::V6(*ip), port)),
+        _ => None,
+    }
+}
+
+fn client_udp_ip_hint(tcp_peer: SocketAddr, destination: &Destination) -> IpAddr {
+    match destination {
+        Destination::Ipv4(ip) if !ip.is_unspecified() => IpAddr::V4(*ip),
+        Destination::Ipv6(ip) if !ip.is_unspecified() => IpAddr::V6(*ip),
+        _ => tcp_peer.ip(),
+    }
+}
+
+fn is_udp_client_source(
+    source_addr: SocketAddr,
+    client_udp_addr: Option<SocketAddr>,
+    expected_client_ip: IpAddr,
+) -> bool {
+    if let Some(client_udp_addr) = client_udp_addr {
+        source_addr == client_udp_addr
+    } else {
+        source_addr.ip() == expected_client_ip
+    }
 }
 
 fn ws_domains(dc: u8, is_media: bool) -> [String; 2] {
@@ -627,6 +1383,8 @@ struct DcKey {
 
 struct AppState {
     dc_map: BTreeMap<u8, Ipv4Addr>,
+    upstream_socks5: Option<UpstreamSocks5Config>,
+    routing_policy: RoutingPolicy,
     ws_blacklist: Mutex<HashSet<DcKey>>,
     dc_fail_until: Mutex<HashMap<DcKey, Instant>>,
     tls_connector: TlsConnector,
@@ -634,6 +1392,19 @@ struct AppState {
 }
 
 impl AppState {
+    fn route_for_destination(&self, destination: &Destination, protocol: RouteProtocol) -> RouteAction {
+        self.routing_policy
+            .decide(routing_target(destination), protocol)
+    }
+
+    fn upstream_for_route(&self, route_action: RouteAction) -> Option<&UpstreamSocks5Config> {
+        if matches!(route_action, RouteAction::Upstream) {
+            self.upstream_socks5.as_ref()
+        } else {
+            None
+        }
+    }
+
     fn is_blacklisted(&self, key: DcKey) -> bool {
         self.ws_blacklist
             .lock()
@@ -696,6 +1467,8 @@ struct Stats {
     connections_tcp_fallback: AtomicU64,
     connections_http_rejected: AtomicU64,
     connections_passthrough: AtomicU64,
+    udp_associations: AtomicU64,
+    connections_upstream: AtomicU64,
     ws_errors: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
@@ -704,12 +1477,14 @@ struct Stats {
 impl Stats {
     fn summary(&self) -> String {
         format!(
-            "total={} ws={} tcp_fb={} http_skip={} pass={} err={} up={} down={}",
+            "total={} ws={} tcp_fb={} udp_assoc={} http_skip={} pass={} upstream={} err={} up={} down={}",
             self.connections_total.load(Ordering::Relaxed),
             self.connections_ws.load(Ordering::Relaxed),
             self.connections_tcp_fallback.load(Ordering::Relaxed),
+            self.udp_associations.load(Ordering::Relaxed),
             self.connections_http_rejected.load(Ordering::Relaxed),
             self.connections_passthrough.load(Ordering::Relaxed),
+            self.connections_upstream.load(Ordering::Relaxed),
             self.ws_errors.load(Ordering::Relaxed),
             human_bytes(self.bytes_up.load(Ordering::Relaxed)),
             human_bytes(self.bytes_down.load(Ordering::Relaxed)),
@@ -717,7 +1492,7 @@ impl Stats {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Destination {
     Ipv4(Ipv4Addr),
     Domain(String),
@@ -731,6 +1506,14 @@ impl fmt::Display for Destination {
             Self::Domain(host) => write!(formatter, "{}", host),
             Self::Ipv6(ip) => write!(formatter, "{}", ip),
         }
+    }
+}
+
+fn routing_target(destination: &Destination) -> RoutingTarget<'_> {
+    match destination {
+        Destination::Ipv4(ip) => RoutingTarget::Ip(IpAddr::V4(*ip)),
+        Destination::Domain(host) => RoutingTarget::Domain(host.as_str()),
+        Destination::Ipv6(ip) => RoutingTarget::Ip(IpAddr::V6(*ip)),
     }
 }
 
@@ -1146,4 +1929,67 @@ fn websocket_accept(key: &str) -> String {
     hasher.update(key.as_bytes());
     hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     BASE64.encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_socks5_udp_packet, parse_socks5_udp_packet, socks5_reply_addr, Destination,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn socks5_udp_packet_roundtrip_ipv4() {
+        let packet = build_socks5_udp_packet(
+            &Destination::Ipv4(Ipv4Addr::new(1, 2, 3, 4)),
+            9000,
+            b"hello",
+        )
+        .expect("expected UDP packet to build");
+
+        let (destination, port, payload) =
+            parse_socks5_udp_packet(&packet).expect("expected UDP packet to parse");
+
+        assert_eq!(destination, Destination::Ipv4(Ipv4Addr::new(1, 2, 3, 4)));
+        assert_eq!(port, 9000);
+        assert_eq!(payload, b"hello");
+    }
+
+    #[test]
+    fn socks5_udp_packet_roundtrip_domain() {
+        let packet = build_socks5_udp_packet(
+            &Destination::Domain("example.com".to_string()),
+            443,
+            b"payload",
+        )
+        .expect("expected UDP packet to build");
+
+        let (destination, port, payload) =
+            parse_socks5_udp_packet(&packet).expect("expected UDP packet to parse");
+
+        assert_eq!(destination, Destination::Domain("example.com".to_string()));
+        assert_eq!(port, 443);
+        assert_eq!(payload, b"payload");
+    }
+
+    #[test]
+    fn fragmented_socks5_udp_packets_are_rejected() {
+        let packet = [0x00, 0x00, 0x01, 0x01, 127, 0, 0, 1, 0x00, 0x35];
+        let error = parse_socks5_udp_packet(&packet).expect_err("expected fragmentation to fail");
+
+        assert!(error.to_string().contains("fragmentation"));
+    }
+
+    #[test]
+    fn socks5_reply_uses_bound_ipv6_address() {
+        let reply = socks5_reply_addr(
+            0x00,
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5353),
+        );
+
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x00);
+        assert_eq!(reply[3], 0x04);
+        assert_eq!(&reply[20..22], &5353_u16.to_be_bytes());
+    }
 }

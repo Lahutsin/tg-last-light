@@ -1,0 +1,33 @@
+{
+  "host": "127.0.0.1",
+  "port": 1080,
+  "dc_ip": [
+    "2:149.154.167.220",
+    "4:149.154.167.220"
+  ],
+  "verbose": false,
+  "upstream_socks5": {
+    "host": "your-vps.example.com",
+    "port": 2080,
+    "username": "alice",
+    "password": "secret"
+  },
+  "default_route": "direct",
+  "routing_rules": [
+    {
+      "name": "blocked-apps-upstream",
+      "domains": [
+        "discord.com",
+        "*.discord.com",
+        "openai.com",
+        "*.openai.com"
+      ],
+      "cidrs": [],
+      "protocols": [
+        "tcp",
+        "udp"
+      ],
+      "action": "upstream"
+    }
+  ]
+}

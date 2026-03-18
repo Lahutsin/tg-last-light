@@ -5,5 +5,8 @@
     "2:149.154.167.220",
     "4:149.154.167.220"
   ],
-  "verbose": false
+  "verbose": false,
+  "upstream_socks5": null,
+  "default_route": "auto",
+  "routing_rules": []
 }
